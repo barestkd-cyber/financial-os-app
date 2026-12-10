@@ -365,6 +365,7 @@ tr:hover td{background:var(--hover);}
 .tile .in{font-size:13px; color:var(--money); font-weight:700; font-variant-numeric:tabular-nums;}
 .fund .next{font-size:13px; color:var(--muted); margin-top:5px;}
 .fund .next b{color:var(--ink);}
+.fund.tap{cursor:pointer;}
 .fund.behind{--ac:var(--belt); --ac-tint:var(--red-tint);}
 .fund.behind .name::after{content:'BEHIND'; font-size:12px; color:var(--belt); font-weight:800; letter-spacing:.5px; padding:2px 10px; border:1px solid var(--belt); border-radius:999px; background:var(--red-tint); flex:none;}
 .sec-lbl{font-size:18px; font-weight:800; text-transform:uppercase; letter-spacing:.5px; color:var(--ink); margin:16px 0 8px; display:flex; align-items:center; gap:8px;}
@@ -912,6 +913,7 @@ function showTab(t){
   if((t==='banks'||t==='home'||t==='income'||t==='txns')&&S&&bankRec().url&&Date.now()-bankRec().lastSync>6*3600*1000)syncAll(false);
   if(t==='txns'&&S)loadTxns(false);
   if(t==='budget'&&S)budgetLoad();
+  if((t==='bills'||t==='funds')&&S)billsLoad();
 }
 function syncAll(manual){ bankSync(manual); if(stripeRec().key)stripeSync(manual); incomeSync(manual); }
 
@@ -1012,12 +1014,12 @@ function renderWkHistory(){
 // is logged the next due day is next month's. The split always lands by the due day, so "Behind"
 // only remains when no Monday is left and the bucket is short. Display only; nothing moves money.
 function nextMonday(from){ const d=new Date(from); d.setHours(0,0,0,0); d.setDate(d.getDate()+((8-d.getDay())%7||7)); return d; }
-function bucketPlan(b){
+function bucketPlan(b,grp){
   const p=billPlan(b); if(p.kind==='asneeded')return Object.assign(p,{weekly:0,behind:false,mondays:0});
   if(p.kind==='flat')return Object.assign(p,{weekly:p.amt*12/52,behind:false,mondays:0}); // same every Monday, whatever the bucket holds
   const today=new Date(); today.setHours(0,0,0,0); const dd=dueDay(b);
   if(!dd)return Object.assign(p,{weekly:p.amt*12/52,behind:false,mondays:0});
-  const paid=mTotal(b.act||{},actKey(b,ymNow()))>0;
+  const paid=billPaid(grp,b)>0;
   let due=new Date(today.getFullYear(),today.getMonth(),dd);
   if(due<today||paid)due=new Date(today.getFullYear(),today.getMonth()+1,dd);
   let mondays=0; for(let d=nextMonday(today); d<=due; d.setDate(d.getDate()+7))mondays++;
@@ -1026,19 +1028,38 @@ function bucketPlan(b){
   return Object.assign(p,{weekly,behind,mondays});
 }
 function bucketCardHTML(grp,b){
-  const p=bucketPlan(b), k=KIND[p.kind];
+  const p=bucketPlan(b,grp), k=KIND[p.kind];
   const pct=p.cap>0?Math.max(0,Math.min(100,p.bucket/p.cap*100)):0, full=p.cap>0&&p.bucket>=p.cap;
   // No repeats (Race, 2026-11-08): the type is the dot color, behind/funded is the border color (plus a
   // red "Behind" word), and next Monday's date is shown once above the grid, so the footer is just
   // this week's amount and the due day.
   const next=p.kind==='asneeded'?'As needed':
     `${p.behind?'<span class="bh">Behind</span> · ':''}<span><b>${fmt0(p.weekly)}</b> ${p.behind?'now':'Mon'}${b.due?' · due '+esc(b.due):''}</span>`;
-  return `<div class="fund ${full?'full':''} ${p.behind?'behind':''}">
+  return `<div class="fund tap ${full?'full':''} ${p.behind?'behind':''}" onclick="bucketFund('${grp}',${b.id})">
     <div class="top"><span class="dot" style="background:${k[1]}" title="${k[0]}"></span><span class="nm">${esc(b.name)}</span>
       <span class="amt"><b style="color:${p.bucket<0?'var(--belt)':'var(--ink)'}">${fmt0(p.bucket)}</b>${p.cap?'<span class="of"> / </span><span class="tgt">'+fmt0(p.cap)+'</span>':''}</span></div>
     ${p.cap?`<div class="bar"><div class="fill" style="width:${pct}%"></div></div>`:''}
     <div class="foot"><div class="next">${next}</div></div>
   </div>`;
+}
+// Tap a bucket card (Race, 2026-12-10: "put that money away now"): record money set aside for that
+// bill. "Add this Monday's $X" is the even split bucketPlan worked out. A record only, no bank transfer.
+function bucketFund(grp,id){
+  const b=S.bills[grp].find(x=>x.id===id); if(!b)return; const p=bucketPlan(b,grp);
+  openModal(`<h3>${esc(b.name)}</h3>
+    <div class="note-line" style="margin:0 0 8px">In the bucket: ${fmt(p.bucket)} of ${fmt(p.amt)}${b.due?' · due '+esc(b.due):''}</div>
+    <div class="field"><label>Amount</label><input type="number" id="m-amt" step="0.01" placeholder="0.00" onkeydown="if(event.key==='Enter')bucketMoveGo('${grp}',${id},1)"></div>
+    <div class="row"><button onclick="closeModal()">Cancel</button>${p.weekly>0.005?`<button onclick="$('m-amt').value=${p.weekly.toFixed(2)};bucketMoveGo('${grp}',${id},1)">Add this Monday's ${fmt(p.weekly)}</button>`:''}<button class="go" onclick="bucketMoveGo('${grp}',${id},1)">Add</button></div>
+    ${p.bucket>0?`<div class="row" style="margin-top:6px"><button onclick="bucketMoveGo('${grp}',${id},-1)">Take out</button></div>`:''}`);
+  setTimeout(()=>$('m-amt').focus(),50);
+}
+// A bank transaction categorized to a bill (cat 'e:<grp>:<id>') pays it out of its bucket: the bucket
+// drops by the payment, never below zero (an unfunded bill does not go negative). Changing the
+// category later does not put the money back; use the bucket's Add for that.
+function bucketPay(cat,amount){
+  const m=/^e:(school|home):(.+)$/.exec(cat||''); if(!m||!(amount<0))return false;
+  const b=((S.bills||{})[m[1]]||[]).find(x=>String(x.id)===m[2]); if(!b)return false;
+  b.bucket=Math.max(0,Math.round(((+b.bucket||0)+amount)*100)/100); return true;
 }
 function bucketMove(grp,id,dir){
   const b=S.bills[grp].find(x=>x.id===id); if(!b)return;
@@ -1050,7 +1071,7 @@ function bucketMove(grp,id,dir){
 function bucketMoveGo(grp,id,dir){
   const v=parseFloat($('m-amt').value); if(isNaN(v)||v<=0)return;
   const b=S.bills[grp].find(x=>x.id===id); if(!b)return;
-  b.bucket=(+b.bucket||0)+dir*v;
+  b.bucket=Math.round(((+b.bucket||0)+dir*v)*100)/100;
   save(); closeModal(); renderFunds(); renderBills(); toast(b.name+' bucket updated.');
 }
 function budgetBucketCardHTML(grp){
@@ -1177,8 +1198,22 @@ function billPlan(b){
   return {kind,amt,cap,bucket,need,st};
 }
 function dueDay(b){ const m=String(b.due||'').match(/\d{1,2}/); return m?+m[0]:0; }
-function billMonthState(b){
-  const paid=mTotal(b.act||{},actKey(b,ymNow()));
+// Paid this month = payments hand-logged on the bill (legacy b.act) plus bank transactions categorized
+// to it this month (TXE cache, filled by billsLoad from fos_txns, cat 'e:<grp>:<id>').
+const TXE={month:'',sums:{}};
+async function billsLoad(){
+  if(!sbUser)return; const ym=ymNow(); if(TXE.month===ym)return;
+  const[a,z]=monthRange(ym);
+  const {data,error}=await sb.from('fos_txns').select('cat,amount').eq('user_id',sbUser.id).gte('posted',a).lt('posted',z).like('cat','e:%').limit(2000);
+  if(error)return;
+  const sums={}; (data||[]).forEach(r=>{ if(r.cat&&+r.amount<0)sums[r.cat]=(sums[r.cat]||0)-(+r.amount); });
+  TXE.month=ym; TXE.sums=sums; renderBills();
+}
+function billPaid(grp,b){
+  return mTotal(b.act||{},actKey(b,ymNow()))+(grp&&TXE.month===ymNow()?(TXE.sums['e:'+grp+':'+b.id]||0):0);
+}
+function billMonthState(b,grp){
+  const paid=billPaid(grp,b);
   if(paid>0)return ['paid','Paid '+fmt0(paid),paid];
   const d=dueDay(b);
   if(d&&new Date().getDate()>d)return ['late','Late, due '+esc(b.due),0];
@@ -1189,7 +1224,7 @@ function payAcctLabel(b){
   const t=ACCT_TAG[b.acct]; return t?t[1]:esc(b.acct||'');
 }
 function expRowHTML(grp,b){
-  const p=billPlan(b), ms=billMonthState(b), k=KIND[p.kind];
+  const p=billPlan(b), ms=billMonthState(b,grp), k=KIND[p.kind];
   const payCls=b.pay==='auto'?'t-auto':b.pay==='manual'?'t-manual':'t-pending';
   const pct=p.amt>0?Math.max(0,Math.min(100,p.bucket/p.amt*100)):0;
   const pair=p.kind==='asneeded'
@@ -1609,6 +1644,7 @@ async function bankSync(manual){
     catch(e){ txErr=true; }
     if($('p-txns').classList.contains('active'))loadTxns(true);
     if($('p-budget').classList.contains('active'))budgetLoad();
+    billsLoad();
     if(manual&&b.lastErrors.length)toast(b.lastErrors[0].slice(0,120));
     else if(manual&&txErr)toast('Synced, but the transaction table did not update.');
     else if(manual)toast(txNew.length?txNew.length+' new transaction'+(txNew.length===1?'':'s')+'.':'Up to date.');
@@ -1654,7 +1690,7 @@ async function txnsPush(txNew,txOld,txPend,now){
   await put(txNew); await put(txOld); await put(txPend);
   // keep this year and the two before it in full (the CSV history starts Nov 2024)
   await sb.from('fos_txns').delete().eq('user_id',sbUser.id).lt('posted',Math.floor(new Date(new Date().getFullYear()-2,0,1).getTime()/1000));
-  TX.loaded=''; TXB.month='';
+  TX.loaded=''; TXB.month=''; TXE.month='';
 }
 const TX={month:curMonthStr(),mode:'todo',acct:'',q:'',rows:[],loading:false,loaded:''};
 function txMonth(dir){ const[y,m]=TX.month.split('-').map(Number); const d=new Date(y,m-1+dir,1); TX.month=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); loadTxns(false); }
@@ -1688,9 +1724,11 @@ async function txConfirmAll(){
   const rows=TX.rows.filter(r=>!r.cat&&(!TX.acct||r.acct_id===TX.acct)&&(!q||(r.descr||'').toLowerCase().includes(q)));
   if(!rows.length)return;
   const stamp=new Date().toISOString();
-  const up=rows.map(r=>{ r.cat=txSuggest(r); return Object.assign({},r,{user_id:sbUser.id,updated_at:stamp}); });
-  TXB.month=''; renderTxns();
-  try{ for(let i=0;i<up.length;i+=300){ const {error}=await sb.from('fos_txns').upsert(up.slice(i,i+300),{onConflict:'user_id,key'}); if(error)throw error; } toast(rows.length+' confirmed.'); }
+  let paidAny=false;
+  const up=rows.map(r=>{ r.cat=txSuggest(r); if(bucketPay(r.cat,r.amount))paidAny=true; return Object.assign({},r,{user_id:sbUser.id,updated_at:stamp}); });
+  if(paidAny)save();
+  TXB.month=''; TXE.month=''; renderTxns();
+  try{ for(let i=0;i<up.length;i+=300){ const {error}=await sb.from('fos_txns').upsert(up.slice(i,i+300),{onConflict:'user_id,key'}); if(error)throw error; } toast(rows.length+' confirmed.'); billsLoad(); }
   catch(e){ toast('Could not save. Try again.'); }
 }
 const txAmt=n=>(n<0?'-':'')+fmt(Math.abs(n));
@@ -1737,16 +1775,18 @@ async function catSet(i,cat){
   const t=TX.rows[i]; if(!t)return;
   const rule=!!(t.payee&&$('m-cat-all')&&$('m-cat-all').checked);
   closeModal();
-  const stamp=new Date().toISOString();
+  const stamp=new Date().toISOString(), was=t.cat;
   t.cat=cat;
+  const paid=cat!==was&&bucketPay(cat,t.amount);
   if(rule){ // a rule only changes what other rows with this payee suggest; they still wait for a tap
     if(!S.txnRules)S.txnRules={};
     if(cat)S.txnRules[t.payee]=cat; else delete S.txnRules[t.payee];
-    save();
   }
-  TXB.month=''; renderTxns();
+  if(rule||paid)save();
+  TXB.month=''; TXE.month=''; renderTxns();
   try{
     const r1=await sb.from('fos_txns').update({cat,updated_at:stamp}).eq('user_id',sbUser.id).eq('key',t.key); if(r1.error)throw r1.error;
+    billsLoad();
   }catch(e){ toast('Could not save that category. Try again.'); }
 }
 function syncBtns(busy){
