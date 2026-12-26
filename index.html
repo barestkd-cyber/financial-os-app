@@ -2319,10 +2319,12 @@ function plaidMatch(reg,pa){
   if(c.length>1){ const d=c.filter(x=>x.type===t); if(d.length===1)c=d; }
   return c.length===1?c[0]:null;
 }
-let _plaidBusy=false;
+// _plaidBusy is a start time, not a flag: a phone can freeze a request when the app goes to the
+// background, and a stuck flag would block every later refresh until a reload.
+let _plaidBusy=0;
 async function plaidSync(manual){
-  if(!S||!sbUser||_plaidBusy||!plaidRec().items.length)return;
-  _plaidBusy=true;
+  if(!S||!sbUser||Date.now()-_plaidBusy<90000||!plaidRec().items.length)return;
+  _plaidBusy=Date.now();
   try{
     const r=await plaidCall({action:'balances'});
     const reg=acctRec(), p=plaidRec(), now=Math.floor(Date.now()/1000), insts={};
@@ -2350,7 +2352,7 @@ async function plaidSync(manual){
     if(manual&&p.errors.length)toast((p.errors[0].inst||'A bank')+': live balance did not update.');
     try{ await plaidTxSync(); }catch(e){}
   }catch(e){ if(manual)toast('Live balances failed. '+(e.message||'')); }
-  finally{ _plaidBusy=false; }
+  finally{ _plaidBusy=0; }
 }
 // Transactions for Plaid-linked accounts (Race, 2026-12-26: "switch transactions to plaid"). Rows go
 // into fos_txns with key 'pl:<transaction_id>' and source 'plaid', on the same acct_id as before.
