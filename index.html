@@ -810,6 +810,7 @@ function defaults(){return {
   accounts:[],
   stripe:{key:'',lastSync:0,onDeck:0,onWay:0,arrival:0,wk:0,mo:0,err:''},
   income:{lastSync:0,data:null,err:''},
+  plaid:{items:[],lastSync:0,errors:[]},
   budgetBucket:0,
   budgetBucketSchool:0,
   budgetFund:{},
@@ -858,6 +859,7 @@ async function cloudSave(){
 function mergeRemote(r){
   const lb=bankRec(), ls=stripeRec();
   if(r.bank&&r.bank.url&&!lb.url)lb.url=r.bank.url;
+  if(r.plaid&&Array.isArray(r.plaid.items)&&r.plaid.items.length&&!plaidRec().items.length)S.plaid.items=r.plaid.items;
   if(r.stripe&&r.stripe.key){
     if(!ls.key||(r.stripe.lastSync||0)>(ls.lastSync||0))S.stripe=Object.assign({},r.stripe,{key:ls.key||r.stripe.key});
   }
@@ -914,8 +916,9 @@ function showTab(t){
   if(t==='txns'&&S)loadTxns(false);
   if(t==='budget'&&S)budgetLoad();
   if((t==='bills'||t==='funds')&&S)billsLoad();
+  if(t==='home'&&S)plaidAuto();
 }
-function syncAll(manual){ bankSync(manual); if(stripeRec().key)stripeSync(manual); incomeSync(manual); }
+function syncAll(manual){ bankSync(manual); plaidSync(manual); if(stripeRec().key)stripeSync(manual); incomeSync(manual); }
 
 // ── TODAY ──────────────────────────────────────────────────────────
 function dayRec(){const d=todayStr(); if(!S.today[d])S.today[d]={checks:DAILY_ITEMS.map(()=>false),income:[],note:''}; return S.today[d];}
@@ -1594,10 +1597,13 @@ async function bankSync(manual){
         if(r){ r.sfId=a.id; r.id='sf:'+a.id; incoming.add(a.id); }
         else{ reg.push(mkSynced(a)); return; }
       }
-      r.name=a.name; if(a.org)r.inst=a.org; r.balance=parseFloat(a.balance)||0; r.asOf=a.asOf||r.asOf; r.stale=false;
+      r.name=a.name; if(a.org)r.inst=a.org; r.stale=false;
+      // A fresher live balance (Plaid) is never overwritten by the once-a-day feed.
+      if(r.plaidAt&&(r.asOf||0)>=(a.asOf||0))return;
+      r.balance=parseFloat(a.balance)||0; r.asOf=a.asOf||r.asOf;
       r.avail=a.avail===undefined||a.avail===null?r.avail:parseFloat(a.avail); // cards: available credit
     });
-    reg.forEach(r=>{ if(r.source==='synced'&&!incoming.has(r.sfId))r.stale=true; });
+    reg.forEach(r=>{ if(r.source==='synced'&&r.sfId&&!r.plaidId&&!incoming.has(r.sfId))r.stale=true; });
     b.lastErrors=(data.errors||[]).map(x=>String(x).slice(0,160)).slice(0,5);
     let added=0;
     // Pending rows are a live snapshot: wiped every sync and re-added from the feed, never recorded in
@@ -1977,6 +1983,7 @@ function mkSynced(a){
 }
 function acctStatus(a){
   if(a.source!=='synced')return ['man','Manual'];
+  if(a.plaidId&&a.plaidAt&&Date.now()-a.plaidAt<6*3600*1000)return ['ok','Live'];
   if(a.stale)return ['attn','Needs attention'];
   if(a.asOf&&Date.now()/1000-a.asOf>7*86400)return ['attn','Needs attention'];
   return ['ok','Synced'];
@@ -2086,6 +2093,12 @@ function renderHome(){
     html+=`<div class="card attn-box"><div class="card-b">${b.lastErrors.map(esc).join('<br>')}
       <div class="note-line">Fix the connection at bridge.simplefin.org, then Sync.</div></div></div>`;
   }
+  const pl=plaidRec();
+  if(pl.errors.length){
+    html+=`<div class="card attn-box"><div class="card-b">${pl.errors.map(e=>esc(e.inst||'Bank')+': '+(e.code==='ITEM_LOGIN_REQUIRED'
+      ?`needs you to sign in again. <button class="small-btn" style="margin-left:6px" onclick="plaidConnect('${String(e.item_id).replace(/[^A-Za-z0-9_-]/g,'')}')">Sign in</button>`
+      :'the live balance did not update ('+esc(e.code)+').')).join('<br>')}</div></div>`;
+  }
   html+=renderByBank(vis);
   if(!vis.length){
     html+=`<div class="card"><div class="card-b"><div class="note-line">No accounts yet. Add your accounts to see where your money is.</div>
@@ -2093,7 +2106,7 @@ function renderHome(){
   }
   $('home-groups').innerHTML=html;
   const n=vis.length, sn=vis.filter(x=>x.a.source==='synced').length;
-  $('home-sub').textContent=n?`${n} account${n===1?'':'s'} · ${sn} synced · last sync ${b.lastSync?new Date(b.lastSync).toLocaleString():'never'}`:'';
+  $('home-sub').textContent=n?`${n} account${n===1?'':'s'} · ${sn} synced · last sync ${b.lastSync?new Date(b.lastSync).toLocaleString():'never'}${pl.lastSync?' · live balances '+new Date(pl.lastSync).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'}):''}`:'';
   renderIncome();
 }
 // Income tab: the Income card (CRM + Spark collected, projections, Stripe). Rebuilt with
@@ -2157,7 +2170,11 @@ function acctRemove(i){
 }
 function addAccount(){
   const linked=!!bankRec().url, hiddenN=acctRec().filter(a=>a.hidden).length;
+  const pl=plaidRec(), pend=plaidPending();
   openModal(`<h3>Add account</h3>
+    ${pend?`<div class="field"><button class="small-btn primary" style="width:100%;padding:8px" onclick="closeModal();plaidStore(plaidPending())">Finish connecting ${esc((pend.institution&&pend.institution.name)||'the bank')}</button></div>`:''}
+    <div class="field"><button class="small-btn primary" style="width:100%;padding:8px" onclick="plaidConnect()">Link a bank for live balances (Plaid)</button>
+      <div class="note-line" style="margin-top:4px">${pl.items.length} of ${pl.max||10} free connections used. A removed one does not come back.</div></div>
     <div class="note-line" style="margin-bottom:10px">Linking a bank through SimpleFIN brings in every account under that login and keeps them synced. Use Manual for anything that can't link.</div>
     <div class="field"><button class="small-btn primary" style="width:100%;padding:8px" onclick="${linked?'addLinked()':'closeModal();bankConnect()'}">${linked?'Link another bank (SimpleFIN)':'Link a bank (SimpleFIN)'}</button></div>
     <div class="field"><button class="small-btn" style="width:100%;padding:8px" onclick="addManual()">Add a manual account</button></div>
@@ -2188,6 +2205,161 @@ function addManualGo(){
   reg.push({id:'m:'+Date.now(),sfId:'',source:'manual',name:nm,nick:'',inst:$('m-inst').value.trim(),type:t,
     balance:isDebtType(t)?-Math.abs(v):v,asOf:Math.floor(Date.now()/1000),stale:false,hidden:false,note:''});
   save(); closeModal(); renderHome(); toast('Account added.');
+}
+
+// ── LIVE BALANCES (Plaid, through the fos-plaid edge function) ─────
+// Race, 2026-12-26: the once-a-day SimpleFIN feed was not enough to decide purchases. Plaid asks the
+// bank for the balance on demand. The Plaid secret and every bank access token live server-side (the
+// fos-plaid edge function and the fos_plaid_items table, service role only); the browser only ever
+// holds a short-lived Link token. SimpleFIN stays as the transaction feed. Plaid's Link script is
+// loaded on demand, only while connecting a bank. The Trial plan allows 10 bank logins and removing
+// one does not free a slot, so a finished Link session is parked in localStorage until the server has
+// stored it. Plaid accounts attach to the existing registry entry (same last four + bank), so
+// nicknames, sides and transactions stay on the same account id.
+const PLAID_REDIRECT='https://barestkd-cyber.github.io/financial-os-app/';
+const PLAID_LT='fos_plaid_lt', PLAID_PEND='fos_plaid_pending';
+function plaidRec(){
+  if(!S.plaid)S.plaid={items:[],lastSync:0,errors:[]};
+  if(!Array.isArray(S.plaid.items))S.plaid.items=[];
+  if(!Array.isArray(S.plaid.errors))S.plaid.errors=[];
+  return S.plaid;
+}
+async function plaidCall(body){
+  const {data,error}=await sb.functions.invoke('fos-plaid',{body});
+  if(error){
+    let m='Request failed.', code='';
+    try{ const j=await error.context.json(); if(j&&j.error){ m=String(j.error); code=String(j.code||''); } }catch(e){}
+    const er=new Error(m); er.code=code; throw er;
+  }
+  return data||{};
+}
+function plaidJs(){
+  return new Promise((ok,no)=>{
+    if(window.Plaid)return ok();
+    const s=document.createElement('script'); s.src='https://cdn.plaid.com/link/v2/stable/link-initialize.js';
+    s.onload=()=>ok(); s.onerror=()=>no(new Error('Could not load Plaid.')); document.head.appendChild(s);
+  });
+}
+// itemId set = sign in again to a bank already linked (uses no new slot).
+async function plaidConnect(itemId){
+  closeModal(); toast('Opening Plaid...');
+  try{
+    await plaidJs();
+    const body={action:'link_token'}; if(itemId)body.item_id=itemId;
+    // Banks that send you to their own sign-in page need the registered return address (hosted app only).
+    const onSite=location.origin+'/financial-os-app/'===PLAID_REDIRECT&&location.pathname.indexOf('/financial-os-app/')===0;
+    let lt;
+    try{ lt=await plaidCall(onSite?Object.assign({redirect_uri:PLAID_REDIRECT},body):body); }
+    catch(e){ if(onSite&&/redirect/i.test(e.message))lt=await plaidCall(body); else throw e; }
+    try{ localStorage.setItem(PLAID_LT,JSON.stringify({token:lt.link_token,item:itemId||'',at:Date.now()})); }catch(e){}
+    plaidOpen(lt.link_token,itemId||'',null);
+  }catch(e){ toast(e.message||'Could not start Plaid.'); }
+}
+function plaidOpen(token,itemId,received){
+  const done=()=>{ try{ localStorage.removeItem(PLAID_LT); }catch(e){} };
+  const cfg={token,
+    onSuccess:(pub,meta)=>{ done(); if(itemId){ toast('Signed in again.'); plaidSync(true); } else plaidFinish(pub,meta&&meta.institution); },
+    onExit:done};
+  if(received)cfg.receivedRedirectUri=received;
+  window.Plaid.create(cfg).open();
+}
+function plaidFinish(pub,inst){
+  const pend={public_token:pub,institution:{institution_id:(inst&&inst.institution_id)||'',name:(inst&&inst.name)||''},at:Date.now()};
+  try{ localStorage.setItem(PLAID_PEND,JSON.stringify(pend)); }catch(e){}
+  return plaidStore(pend);
+}
+// A finished Link session the server has not stored yet (the token is good for 30 minutes).
+function plaidPending(){
+  try{ const p=JSON.parse(localStorage.getItem(PLAID_PEND)||'null'); if(p&&p.public_token&&Date.now()-p.at<25*60*1000)return p; }catch(e){}
+  return null;
+}
+async function plaidItems(){
+  const r=await plaidCall({action:'status'}), p=plaidRec();
+  p.items=(r.items||[]).map(i=>({item_id:String(i.item_id),inst:String(i.inst_name||'')})); p.max=r.max||10;
+  return p.items;
+}
+async function plaidStore(pend){
+  if(!pend)return;
+  const clear=()=>{ try{ localStorage.removeItem(PLAID_PEND); }catch(e){} };
+  const before=plaidRec().items.length;
+  try{
+    const r=await plaidCall({action:'exchange',public_token:pend.public_token,institution:pend.institution});
+    clear();
+    const p=plaidRec(); if(!p.items.some(i=>i.item_id===r.item_id))p.items.push({item_id:String(r.item_id),inst:String(r.inst_name||'')});
+    save(); toast((r.inst_name||'Bank')+' connected.'); plaidSync(true);
+  }catch(e){
+    // The reply may have been lost after the server stored it: ask the server what it has.
+    try{ if((await plaidItems()).length>before){ clear(); save(); toast('Bank connected.'); plaidSync(true); return; } }catch(_){}
+    toast('The bank connected, but saving it failed. Open Add Account to finish.');
+  }
+}
+const plaidInst=s=>String(s||'').toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,4);
+const plaidMask=a=>{ const m=/\(([0-9a-z]{2,6})\)\s*$/i.exec(a.name||''); return m?m[1].toLowerCase():''; };
+function plaidType(pa){
+  const t=pa.type, s=String(pa.subtype||'');
+  if(t==='credit')return 'credit';
+  if(t==='loan')return 'loan';
+  if(t==='investment'||t==='brokerage')return 'invest';
+  if(t==='depository')return /sav|money market|cd/.test(s)?'savings':'checking';
+  return 'other';
+}
+// The registry entry a Plaid account belongs to: already attached, else the one unattached account
+// with the same last four at the same bank (type breaks a tie), else the one unattached account with
+// that last four anywhere on the same side (cash or debt). No clear single match = a new account.
+function plaidMatch(reg,pa){
+  const hit=reg.find(x=>x.plaidId===pa.account_id); if(hit)return hit;
+  const mask=String(pa.mask||'').toLowerCase(); if(!mask)return null;
+  const t=plaidType(pa), free=reg.filter(x=>!x.plaidId&&plaidMask(x)===mask);
+  let c=free.filter(x=>plaidInst(x.inst)===plaidInst(pa.inst));
+  if(!c.length)c=free.filter(x=>isDebtType(x.type)===isDebtType(t));
+  if(c.length>1){ const d=c.filter(x=>x.type===t); if(d.length===1)c=d; }
+  return c.length===1?c[0]:null;
+}
+let _plaidBusy=false;
+async function plaidSync(manual){
+  if(!S||!sbUser||_plaidBusy||!plaidRec().items.length)return;
+  _plaidBusy=true;
+  try{
+    const r=await plaidCall({action:'balances'});
+    const reg=acctRec(), p=plaidRec(), now=Math.floor(Date.now()/1000), insts={};
+    (r.accounts||[]).forEach(pa=>{
+      insts[pa.item_id]=pa.inst||'';
+      let a=plaidMatch(reg,pa);
+      if(!a){
+        a={id:'pl:'+pa.account_id,sfId:'',source:'synced',name:String(pa.name||pa.official_name||'Account').slice(0,80)+(pa.mask?' ('+pa.mask+')':''),
+          nick:'',inst:String(pa.inst||''),type:plaidType(pa),balance:0,asOf:0,stale:false,hidden:false,note:''};
+        reg.push(a);
+      }
+      const num=v=>v===null||v===undefined||isNaN(+v)?null:+v;
+      const cur=num(pa.current), av=num(pa.available), lim=num(pa.limit), debt=isDebtType(a.type);
+      a.plaidId=pa.account_id; a.plaidItem=pa.item_id; a.plaidAt=Date.now(); a.source='synced'; a.stale=false;
+      if(cur!==null)a.balance=debt?-cur:cur; else if(av!==null&&!debt)a.balance=av;
+      a.avail=av;
+      if(a.type==='credit'&&lim>0)a.limit=lim;
+      const up=pa.updated?Math.floor(Date.parse(pa.updated)/1000):0;
+      a.asOf=up>0?up:now;
+    });
+    p.errors=(r.errors||[]).map(e=>{ insts[e.item_id]=e.inst||''; return {item_id:String(e.item_id||''),inst:String(e.inst||'').slice(0,60),code:String(e.code||'ERROR').slice(0,40),message:String(e.message||'').slice(0,160)}; });
+    const ids=Object.keys(insts); if(ids.length)p.items=ids.map(id=>({item_id:id,inst:insts[id]}));
+    p.lastSync=Date.now();
+    save(); renderHome();
+    if(manual&&p.errors.length)toast((p.errors[0].inst||'A bank')+': live balance did not update.');
+  }catch(e){ if(manual)toast('Live balances failed. '+(e.message||'')); }
+  finally{ _plaidBusy=false; }
+}
+// Live balances refresh when the Accounts page is opened or the app comes back to the front,
+// at most once every five minutes.
+function plaidAuto(){ if(S&&plaidRec().items.length&&Date.now()-plaidRec().lastSync>5*60*1000)plaidSync(false); }
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible'&&S&&sbUser&&$('p-home').classList.contains('active'))plaidAuto(); });
+// After sign-in: finish a bank's own sign-in page handing back to Plaid, and store any parked connection.
+function plaidBoot(){
+  if(/[?&]oauth_state_id=/.test(location.search)){
+    let lt=null; try{ lt=JSON.parse(localStorage.getItem(PLAID_LT)||'null'); }catch(e){}
+    const href=location.href; history.replaceState(null,'',location.pathname);
+    if(lt&&lt.token)plaidJs().then(()=>plaidOpen(lt.token,lt.item||'',href)).catch(()=>toast('Could not load Plaid.'));
+    return;
+  }
+  const pend=plaidPending(); if(pend)plaidStore(pend);
 }
 
 // ── INCOMING (Stripe) ──────────────────────────────────────────────
@@ -2350,6 +2522,7 @@ async function enterApp(user){
   $('app').classList.add('authed');
   renderAll();
   showTab('home');
+  plaidBoot();
 }
 async function loadState(){
   let row=null, fetched=false;
