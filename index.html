@@ -1684,7 +1684,11 @@ function monthRange(ym){ const[y,m]=ym.split('-').map(Number); return [Math.floo
 async function txnsPush(txNew,txOld,txPend,now){
   if(!sbUser)return;
   const put=async rows=>{ for(let i=0;i<rows.length;i+=300){ const {error}=await sb.from('fos_txns').upsert(rows.slice(i,i+300),{onConflict:'user_id,key'}); if(error)throw error; } };
-  const del=await sb.from('fos_txns').delete().eq('user_id',sbUser.id).eq('pending',true); if(del.error)throw del.error;
+  // Accounts whose transactions come from Plaid (plaidTx) are left out of this feed entirely, and
+  // Plaid's own pending rows are never part of the pending snapshot wiped here.
+  const viaPlaid=new Set(acctRec().filter(a=>a.plaidTx).map(a=>a.id));
+  [txNew,txOld,txPend].forEach(l=>{ for(let i=l.length-1;i>=0;i--){ if(viaPlaid.has(l[i].acct_id))l.splice(i,1); } });
+  const del=await sb.from('fos_txns').delete().eq('user_id',sbUser.id).eq('pending',true).neq('source','plaid'); if(del.error)throw del.error;
   // Rows imported from bank CSVs (key 'csv:...') cover the same days as the feed's first pull: a new
   // feed row that matches an imported one (same account, same amount, within 2 days) is not added.
   if(txNew.length){
@@ -2344,8 +2348,94 @@ async function plaidSync(manual){
     p.lastSync=Date.now();
     save(); renderHome();
     if(manual&&p.errors.length)toast((p.errors[0].inst||'A bank')+': live balance did not update.');
+    try{ await plaidTxSync(); }catch(e){}
   }catch(e){ if(manual)toast('Live balances failed. '+(e.message||'')); }
   finally{ _plaidBusy=false; }
+}
+// Transactions for Plaid-linked accounts (Race, 2026-12-26: "switch transactions to plaid"). Rows go
+// into fos_txns with key 'pl:<transaction_id>' and source 'plaid', on the same acct_id as before.
+// Each bank has a cursor (S.plaid.cursors) that only advances after its rows are stored, and every
+// step can be repeated safely. The switch per account: the first successful pull sets plaidTx (the
+// SimpleFIN feed then skips that account, see txnsPush) and plaidTxFrom = seven days earlier. Plaid
+// rows older than that are ignored, so the categorized history stays as it is; inside those seven
+// days a Plaid row replaces the one SimpleFIN/CSV row it duplicates (same account, same amount,
+// nearest date within 3 days) and keeps its category. A pending row's category carries to the
+// posted row that replaces it.
+function plaidTs(t){
+  const d=String(t.date||t.authorized_date||'').split('-').map(Number);
+  return d.length===3&&d[0]?Math.floor(new Date(d[0],d[1]-1,d[2],12).getTime()/1000):Math.floor(Date.now()/1000);
+}
+async function plaidTxSync(){
+  if(!sbUser)return;
+  const p=plaidRec(); if(!p.cursors)p.cursors={}; if(!Array.isArray(p.txDel))p.txDel=[];
+  const uid=sbUser.id, T=()=>sb.from('fos_txns');
+  const chunks=(l,n)=>{ const o=[]; for(let i=0;i<l.length;i+=n)o.push(l.slice(i,i+n)); return o; };
+  const delKeys=async keys=>{ for(const c of chunks(keys,100)){ const {error}=await T().delete().eq('user_id',uid).in('key',c); if(error)throw error; } };
+  const put=async rows=>{ for(const c of chunks(rows,300)){ const {error}=await T().upsert(c,{onConflict:'user_id,key'}); if(error)throw error; } };
+  // rows a previous run replaced but could not delete
+  if(p.txDel.length){ await delKeys(p.txDel); p.txDel=[]; save(); }
+  const r=await plaidCall({action:'transactions',cursors:p.cursors});
+  const okItems=(r.items||[]); if(!okItems.length)return;
+  const reg=acctRec(), by={}, nowS=Math.floor(Date.now()/1000);
+  reg.forEach(a=>{ if(a.plaidId)by[a.plaidId]=a; });
+  // flip the accounts of every bank that answered, before any row is written
+  const day0=()=>{ const d=new Date(); d.setHours(0,0,0,0); return Math.floor(d.getTime()/1000)-7*86400; };
+  const firstTime=[], freshIds=[];
+  okItems.forEach(it=>reg.forEach(a=>{
+    if(a.plaidItem!==it.item_id)return;
+    if(!a.plaidTx){ a.plaidTx=true; a.plaidTxFrom=day0(); firstTime.push(a.id); }
+    if(it.fresh)freshIds.push(a.id);
+  }));
+  if(firstTime.length)save();
+  const map=new Map(), gone=[];
+  okItems.forEach(it=>{
+    (it.added||[]).concat(it.modified||[]).forEach(t=>{
+      const a=by[t.account_id]; if(!a||!t.id)return;
+      const amt=Math.round(-(+t.amount)*100)/100, posted=plaidTs(t); if(isNaN(amt)||posted<(a.plaidTxFrom||0))return;
+      const desc=String(t.merchant_name||t.name||'').slice(0,200);
+      map.set('pl:'+t.id,{row:{user_id:uid,key:'pl:'+t.id,acct_id:a.id,acct_name:String(a.name||'').slice(0,80),inst:String(a.inst||'').slice(0,80),
+        posted,amount:amt,descr:desc,payee:payeeKey(desc),pending:!!t.pending,source:'plaid'},from:t.pending_id?'pl:'+t.pending_id:''});
+    });
+    (it.removed||[]).forEach(id=>{ if(id)gone.push('pl:'+id); });
+  });
+  gone.forEach(k=>map.delete(k));
+  const all=[...map.values()];
+  // A bank read from the start resends every pending row it still has: clear that account's old ones.
+  // An account switching over also drops the SimpleFIN pending snapshot it no longer feeds.
+  const wipe=[...new Set(freshIds.concat(firstTime))];
+  for(const c of chunks(wipe,50)){ const {error}=await T().delete().eq('user_id',uid).eq('pending',true).in('acct_id',c); if(error)throw error; }
+  // which of these rows are already stored, and the category of each pending row being replaced
+  const look=[...new Set(all.map(x=>x.row.key).concat(all.map(x=>x.from).filter(Boolean)))], have=new Map();
+  for(const c of chunks(look,100)){ const {data,error}=await T().select('key,cat').eq('user_id',uid).in('key',c); if(error)throw error; (data||[]).forEach(x=>have.set(x.key,x.cat)); }
+  const fresh=all.filter(x=>!have.has(x.row.key)), old=all.filter(x=>have.has(x.row.key)).map(x=>x.row);
+  fresh.forEach(x=>{ x.row.cat=(x.from&&have.get(x.from))||null; });
+  // rows from the other feeds that these replace (posted rows only, one for one)
+  const adopt=[];
+  if(fresh.length){
+    const ids=[...new Set(fresh.map(x=>x.row.acct_id))], lo=Math.min(...fresh.map(x=>x.row.posted))-3*86400, ex=[];
+    for(const c of chunks(ids,50)){
+      for(let from=0;;from+=1000){
+        const {data,error}=await T().select('key,acct_id,posted,amount,cat').eq('user_id',uid).neq('source','plaid').eq('pending',false).in('acct_id',c).gte('posted',lo).order('key').range(from,from+999);
+        if(error)throw error; ex.push(...(data||[])); if(!data||data.length<1000)break;
+      }
+    }
+    fresh.filter(x=>!x.row.pending).sort((a,b)=>a.row.posted-b.row.posted).forEach(x=>{
+      let best=-1, gap=3*86400+1;
+      ex.forEach((e,i)=>{ if(e&&e.acct_id===x.row.acct_id&&Math.abs((+e.amount)-x.row.amount)<0.005){ const g=Math.abs(e.posted-x.row.posted); if(g<gap){ gap=g; best=i; } } });
+      if(best>=0){ if(!x.row.cat&&ex[best].cat)x.row.cat=ex[best].cat; adopt.push(ex[best].key); ex[best]=null; }
+    });
+  }
+  await put(fresh.map(x=>x.row)); await put(old);
+  const dels=gone.concat(adopt);
+  if(dels.length){ p.txDel=dels; save(); await delKeys(dels); p.txDel=[]; }
+  okItems.forEach(it=>{ if(typeof it.cursor==='string')p.cursors[it.item_id]=it.cursor; });
+  p.txSync=Date.now(); save();
+  if(all.length||gone.length||wipe.length){
+    TX.loaded=''; TXB.month=''; TXE.month='';
+    if($('p-txns').classList.contains('active'))loadTxns(true);
+    if($('p-budget').classList.contains('active'))budgetLoad();
+    billsLoad();
+  }
 }
 // Live balances refresh when the Accounts page is opened or the app comes back to the front,
 // at most once every five minutes.
