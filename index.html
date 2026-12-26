@@ -1992,6 +1992,14 @@ function acctStatus(a){
   if(a.asOf&&Date.now()/1000-a.asOf>7*86400)return ['attn','Needs attention'];
   return ['ok','Synced'];
 }
+// Card minimum payment from the bank (Plaid): "min $55 due Jan 2", or "past due" when the bank says so.
+function cardDue(a){
+  if(a.type!=='credit'||!a.plaidId||a.minDue===undefined||a.minDue===null)return '';
+  if(!(+a.minDue>0)&&!a.overdue)return 'nothing due';
+  const d=String(a.dueDate||'').split('-').map(Number);
+  const when=d.length===3&&d[0]?' due '+new Date(d[0],d[1]-1,d[2]).toLocaleDateString(undefined,{month:'short',day:'numeric'}):'';
+  return (a.overdue?'<b style="color:var(--belt)">past due</b> · ':'')+'min '+fmt(+a.minDue)+when;
+}
 function acctRowHTML(a,i,extra){
   const st=acctStatus(a), bal=+a.balance||0, debt=isDebtType(a.type);
   // Available credit: from the user-entered limit when set (limit minus owed), else the bank's
@@ -2005,7 +2013,7 @@ function acctRowHTML(a,i,extra){
   const av=acctAvail(a), diff=av===null?0:bal-av;
   const big=av===null?bal:av;
   if(av!==null&&Math.abs(diff)>0.005)avail=(diff>0?fmt(diff)+' spent':fmt(-diff)+' arriving')+' · '+fmt(bal)+' ledger';
-  const sub2=[debt&&bal<0?'owed':'',avail].filter(Boolean).join(' · ');
+  const sub2=[debt&&bal<0?'owed':'',avail,cardDue(a)].filter(Boolean).join(' · ');
   const x=extra||{};
   return `<div class="acct ${x.nest?'nest':''}">
     <span class="icb">${ico(acctIco(a))}</span>
@@ -2178,7 +2186,8 @@ function addAccount(){
   openModal(`<h3>Add account</h3>
     ${pend?`<div class="field"><button class="small-btn primary" style="width:100%;padding:8px" onclick="closeModal();plaidStore(plaidPending())">Finish connecting ${esc((pend.institution&&pend.institution.name)||'the bank')}</button></div>`:''}
     <div class="field"><button class="small-btn primary" style="width:100%;padding:8px" onclick="plaidConnect()">Link a bank for live balances (Plaid)</button>
-      <div class="note-line" style="margin-top:4px">${pl.items.length} of ${pl.max||10} free connections used. A removed one does not come back.</div></div>
+      <div class="note-line" style="margin-top:4px">${pl.items.length} of ${pl.max||10} free connections used. A removed one does not come back.</div>
+      ${pl.items.map(it=>`<div class="note-line" style="display:flex;justify-content:space-between;align-items:center;margin-top:6px"><span>${esc(it.inst||'Bank')}${(pl.liabNeed||[]).includes(it.item_id)?' · needs Update to share card minimums':''}</span><button class="small-btn" onclick="plaidConnect('${String(it.item_id).replace(/[^A-Za-z0-9_-]/g,'')}')">Update</button></div>`).join('')}</div>
     <div class="note-line" style="margin-bottom:10px">Linking a bank through SimpleFIN brings in every account under that login and keeps them synced. Use Manual for anything that can't link.</div>
     <div class="field"><button class="small-btn primary" style="width:100%;padding:8px" onclick="${linked?'addLinked()':'closeModal();bankConnect()'}">${linked?'Link another bank (SimpleFIN)':'Link a bank (SimpleFIN)'}</button></div>
     <div class="field"><button class="small-btn" style="width:100%;padding:8px" onclick="addManual()">Add a manual account</button></div>
@@ -2262,7 +2271,7 @@ async function plaidConnect(itemId){
 function plaidOpen(token,itemId,received){
   const done=()=>{ try{ localStorage.removeItem(PLAID_LT); }catch(e){} };
   const cfg={token,
-    onSuccess:(pub,meta)=>{ done(); if(itemId){ toast('Signed in again.'); plaidSync(true); } else plaidFinish(pub,meta&&meta.institution); },
+    onSuccess:(pub,meta)=>{ done(); if(itemId){ toast('Updated.'); plaidRec().liabSync=0; plaidSync(true); } else plaidFinish(pub,meta&&meta.institution); },
     onExit:done};
   if(received)cfg.receivedRedirectUri=received;
   window.Plaid.create(cfg).open();
@@ -2351,6 +2360,7 @@ async function plaidSync(manual){
     save(); renderHome();
     if(manual&&p.errors.length)toast((p.errors[0].inst||'A bank')+': live balance did not update.');
     try{ await plaidTxSync(); }catch(e){}
+    try{ await plaidLiabSync(manual); }catch(e){}
   }catch(e){ if(manual)toast('Live balances failed. '+(e.message||'')); }
   finally{ _plaidBusy=0; }
 }
@@ -2363,6 +2373,23 @@ async function plaidSync(manual){
 // days a Plaid row replaces the one SimpleFIN/CSV row it duplicates (same account, same amount,
 // nearest date within 3 days) and keeps its category. A pending row's category carries to the
 // posted row that replaces it.
+// Card minimums (Plaid Liabilities): minimum payment, due date and the bank's overdue flag, stored on
+// the account (minDue, dueDate, overdue, minAt). Checked on a manual Sync or when six hours old. A bank
+// connected before this existed has to grant it once (Add Account, Update); those are in liabNeed.
+async function plaidLiabSync(manual){
+  const p=plaidRec(), reg=acctRec();
+  if(!manual&&Date.now()-(p.liabSync||0)<6*3600*1000)return;
+  const ids=[...new Set(reg.filter(a=>a.plaidId&&a.type==='credit'&&a.plaidItem).map(a=>a.plaidItem))];
+  if(!ids.length)return;
+  const r=await plaidCall({action:'liabilities',items:ids});
+  const by={}; acctRec().forEach(a=>{ if(a.plaidId)by[a.plaidId]=a; });
+  (r.cards||[]).forEach(c=>{
+    const a=by[c.account_id]; if(!a)return;
+    a.minDue=c.min===null||isNaN(+c.min)?null:+c.min; a.dueDate=String(c.due||''); a.overdue=c.overdue===true; a.minAt=Date.now();
+  });
+  const q=plaidRec(); q.liabNeed=(r.need||[]).map(String); q.liabSync=Date.now();
+  save(); renderHome();
+}
 function plaidTs(t){
   const d=String(t.date||t.authorized_date||'').split('-').map(Number);
   return d.length===3&&d[0]?Math.floor(new Date(d[0],d[1]-1,d[2],12).getTime()/1000):Math.floor(Date.now()/1000);
