@@ -753,7 +753,11 @@ let cloudReady=false;   // true once the fos_state row was fetched or confirmed 
 let fromDefaults=false; // S was seeded from defaults() because neither cloud nor mirror had data
 let cloudSeen='';       // updated_at of the cloud row this device last loaded or wrote (multi-device guard)
 let cloudBase=null;     // each top-level section of S as text, as of that same moment (see mergeRemote)
-function snapKeys(){ const o={}; for(const k of Object.keys(S||{}))o[k]=JSON.stringify(S[k]); return o; }
+// Text of a value with object keys sorted, so the same data compares equal however it was ordered.
+function canon(v){ return JSON.stringify(v,(k,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.keys(x).sort().reduce((o,q)=>(o[q]=x[q],o),{}):x); }
+function snapKeys(){ const o={}; for(const k of Object.keys(S||{}))o[k]=canon(S[k]); return o; }
+// The server and the browser print the same moment differently, so compare the moments, not the text.
+function sameStamp(a,b){ return !!a&&!!b&&Date.parse(a)===Date.parse(b); }
 
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -851,7 +855,7 @@ async function cloudSave(){
     // credentials and fresher sync results into this save instead of erasing them.
     const {data:cur}=await sb.from('fos_state').select('data,updated_at').eq('user_id',sbUser.id).maybeSingle();
     let took=false;
-    if(cur&&cur.updated_at&&cur.updated_at!==cloudSeen&&cur.data)took=mergeRemote(cur.data);
+    if(cur&&cur.updated_at&&!sameStamp(cur.updated_at,cloudSeen)&&cur.data)took=mergeRemote(cur.data);
     const stamp=new Date().toISOString(), snap=snapKeys();
     const {error}=await sb.from('fos_state').upsert({user_id:sbUser.id,data:S,updated_at:stamp});
     if(error)throw error;
@@ -868,8 +872,8 @@ function mergeRemote(r){
   let took=false;
   if(cloudBase){
     for(const k of Object.keys(r)){
-      const mine=JSON.stringify(S[k]);
-      if(mine===cloudBase[k]&&JSON.stringify(r[k])!==mine){ S[k]=r[k]; took=true; }
+      const mine=canon(S[k]);
+      if(mine===cloudBase[k]&&canon(r[k])!==mine){ S[k]=r[k]; took=true; }
     }
   }
   const lb=bankRec(), ls=stripeRec();
@@ -886,7 +890,7 @@ async function refreshIfStale(){
   if(!sbUser||!S||_saveT||document.visibilityState!=='visible')return;
   try{
     const {data}=await sb.from('fos_state').select('data,updated_at').eq('user_id',sbUser.id).maybeSingle();
-    if(data&&data.updated_at&&data.updated_at!==cloudSeen&&data.data){ S=data.data; cloudSeen=data.updated_at; writeMirror(); renderAll(); cloudBase=snapKeys(); }
+    if(data&&data.updated_at&&!sameStamp(data.updated_at,cloudSeen)&&data.data){ S=data.data; cloudSeen=data.updated_at; writeMirror(); renderAll(); cloudBase=snapKeys(); }
   }catch(e){}
 }
 document.addEventListener('visibilitychange',refreshIfStale);
